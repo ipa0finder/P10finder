@@ -1,0 +1,19 @@
+name: P10finder
+options:
+  bundleIdPrefix: com.p10finder
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  P10finder:
+    type: application
+    platform: iOS
+    sources:
+      - path: P10finderApp.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.p10finder.app
+        INFOPLIST_FILE: Info.plist
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        GENERATE_INFOPLIST_FILE: NO
