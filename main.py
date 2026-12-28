@@ -248,4 +248,255 @@ async def fetch_ebay(query: str, max_price: float | None = None) -> list[dict]:
 
 
 async def _run_apify_actor(actor_id: str, run_input: dict) -> list[dict]:
-    if
+    if not APIFY_TOKEN or not actor_id:
+        return []
+    url = f"https://api.apify.com/v2/acts/{actor_id}/run-sync-get-dataset-items"
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        resp = await client.post(url, params={"token": APIFY_TOKEN}, json=run_input)
+        if resp.status_code not in (200, 201):
+            return []
+        data = resp.json()
+        return data if isinstance(data, list) else []
+
+
+async def fetch_grailed(query: str, max_price: float | None = None) -> list[dict]:
+    rows = await _run_apify_actor(
+        APIFY_GRAILED_ACTOR,
+        {"query": query, "maxPrice": max_price, "sold": False},
+    )
+    results = []
+    for raw in rows:
+        try:
+            price = float(raw.get("price", 0))
+        except (TypeError, ValueError):
+            continue
+        item_id = str(raw.get("id") or raw.get("url") or "")
+        results.append({
+            "id": f"grailed_{item_id}",
+            "platform": "Grailed",
+            "query": query,
+            "title": (raw.get("title") or query)[:80],
+            "price": price,
+            "currency": raw.get("currency", "USD"),
+            "url": raw.get("url", ""),
+            "image_url": raw.get("imageUrl") or raw.get("image_url"),
+            "size": raw.get("size"),
+            "condition": raw.get("condition"),
+        })
+    return results
+
+
+async def fetch_mercari(query: str, max_price: float | None = None) -> list[dict]:
+    rows = await _run_apify_actor(
+        APIFY_MERCARI_ACTOR,
+        {"searchQuery": query, "maxPrice": max_price},
+    )
+    results = []
+    for raw in rows:
+        try:
+            price = float(raw.get("price", 0))
+        except (TypeError, ValueError):
+            continue
+        item_id = str(raw.get("id") or raw.get("itemId") or "")
+        results.append({
+            "id": f"mercari_{item_id}",
+            "platform": "Mercari",
+            "query": query,
+            "title": (raw.get("name") or raw.get("title") or query)[:80],
+            "price": price,
+            "currency": "USD",
+            "url": raw.get("url", ""),
+            "image_url": raw.get("photo") or raw.get("imageUrl"),
+            "size": raw.get("size"),
+            "condition": raw.get("itemCondition") or raw.get("condition"),
+        })
+    return results
+
+
+async def fetch_poshmark(query: str, max_price: float | None = None) -> list[dict]:
+    rows = await _run_apify_actor(
+        APIFY_POSHMARK_ACTOR,
+        {"query": query, "maxPrice": max_price},
+    )
+    results = []
+    for raw in rows:
+        try:
+            price = float(raw.get("price", 0))
+        except (TypeError, ValueError):
+            continue
+        item_id = str(raw.get("id") or raw.get("listingId") or "")
+        results.append({
+            "id": f"poshmark_{item_id}",
+            "platform": "Poshmark",
+            "query": query,
+            "title": (raw.get("title") or query)[:80],
+            "price": price,
+            "currency": "USD",
+            "url": raw.get("url", ""),
+            "image_url": raw.get("pictureUrl") or raw.get("imageUrl"),
+            "size": raw.get("size"),
+            "condition": raw.get("condition"),
+        })
+    return results
+
+
+async def fetch_depop(query: str, max_price: float | None = None) -> list[dict]:
+    if not SCRAPER_API_KEY:
+        return []
+    url = "https://api.scrapebadger.com/v1/depop/search"
+    params = {"query": query, "sort": "newlyListed", "market": "us"}
+    if max_price:
+        params["priceMax"] = int(max_price)
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.get(url, headers={"x-api-key": SCRAPER_API_KEY}, params=params)
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+
+    results = []
+    for raw in data.get("items", []):
+        slug = raw.get("slug", "")
+        results.append({
+            "id": f"depop_{raw.get('id', slug)}",
+            "platform": "Depop",
+            "query": query,
+            "title": raw.get("description", "")[:80].strip() or query,
+            "price": float(raw.get("price", {}).get("priceAmount", 0)),
+            "currency": raw.get("price", {}).get("currencyName", "USD"),
+            "url": f"https://www.depop.com/products/{slug}/",
+            "image_url": (raw.get("pictures") or [{}])[0].get("url"),
+            "size": raw.get("size"),
+            "condition": raw.get("condition"),
+        })
+    return results
+
+
+async def fetch_vinted(query: str, max_price: float | None = None) -> list[dict]:
+    if not SCRAPER_API_KEY:
+        return []
+    url = "https://api.scrapebadger.com/v1/vinted/search"
+    params = {"query": query, "order": "newest_first", "country": "us"}
+    if max_price:
+        params["price_to"] = int(max_price)
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.get(url, headers={"x-api-key": SCRAPER_API_KEY}, params=params)
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+
+    results = []
+    for raw in data.get("items", []):
+        item_id = str(raw.get("id", ""))
+        results.append({
+            "id": f"vinted_{item_id}",
+            "platform": "Vinted",
+            "query": query,
+            "title": raw.get("title", query),
+            "price": float(raw.get("price", 0)),
+            "currency": raw.get("currency", "USD"),
+            "url": raw.get("url", f"https://www.vinted.com/items/{item_id}"),
+            "image_url": raw.get("photo", {}).get("url"),
+            "size": raw.get("size_title"),
+            "condition": raw.get("status"),
+        })
+    return results
+
+
+async def fetch_all_platforms(query: str, max_price: float | None = None) -> list[dict]:
+    batches = await asyncio.gather(
+        fetch_ebay(query, max_price),
+        fetch_depop(query, max_price),
+        fetch_vinted(query, max_price),
+        fetch_grailed(query, max_price),
+        fetch_mercari(query, max_price),
+        fetch_poshmark(query, max_price),
+        return_exceptions=True,
+    )
+    merged = []
+    for batch in batches:
+        if isinstance(batch, list):
+            merged.extend(batch)
+    return merged
+
+
+# ==============================================================================
+# NOTIFICATIONS & POLLING WORKER
+# ==============================================================================
+async def send_push_alert(item: dict):
+    if not NTFY_TOPIC:
+        return
+    msg = (
+        f"[{item['platform']}] ${item['price']:.0f} ({item['discount_pct']}% below avg)\n"
+        f"{item['title']}\nSize: {item.get('size') or 'N/A'}"
+    )
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        await client.post(
+            f"https://ntfy.sh/{NTFY_TOPIC}",
+            content=msg.encode("utf-8"),
+            headers={
+                "Title": f"Deal Score {item['deal_score']}/100",
+                "Click": item["url"],
+                "Tags": "fire,shopping_bags",
+            },
+        )
+
+
+async def poll_marketplaces():
+    for watch in WATCHLIST:
+        q = watch["query"]
+        max_p = watch.get("max_price")
+        min_score = watch.get("min_score", 65.0)
+
+        items = await fetch_all_platforms(q, max_p)
+
+        for item in items:
+            if item["price"] <= 3.0 or await is_seen(item["id"]):
+                continue
+
+            platform = item["platform"]
+            baseline = await get_historical_prices(platform, q)
+            score, discount_pct = evaluate_deal(item["price"], baseline, item.get("condition", ""))
+
+            await record_price(platform, q, item["price"])
+
+            item["deal_score"] = score
+            item["discount_pct"] = discount_pct
+
+            if score >= min_score:
+                await save_deal(item)
+                await send_push_alert(item)
+
+
+# ==============================================================================
+# FASTAPI APP & ENDPOINTS
+# ==============================================================================
+scheduler = AsyncIOScheduler()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_db()
+    scheduler.add_job(poll_marketplaces, "interval", minutes=2, id="poller")
+    scheduler.start()
+    yield
+    scheduler.shutdown()
+
+
+app = FastAPI(title="P10finder API", lifespan=lifespan)
+
+
+class WatchItem(BaseModel):
+    query: str
+    max_price: float | None = None
+    min_score: float = 65.0
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.get("/deals")
+async def list_deals(min_score: float = 60.0, limit: int = 
