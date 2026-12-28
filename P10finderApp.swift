@@ -1,177 +1,424 @@
 import SwiftUI
+import WebKit
 
 // MARK: - Models
 
-struct ClientWatchItem: Codable, Identifiable, Equatable {
+struct SearchTicket: Codable, Identifiable, Equatable {
     let id: UUID
-    var query: String
-    var maxPrice: Double?
-    var minScore: Double
-    var platforms: [String]
+    var name: String
+    var targetPrice: Double?
+    var minCondition: ConditionTier
+    var createdAt: Date
 
     init(
         id: UUID = UUID(),
-        query: String,
-        maxPrice: Double? = nil,
-        minScore: Double = 65,
-        platforms: [String] = Marketplace.allCases.map(\.rawValue)
+        name: String,
+        targetPrice: Double? = nil,
+        minCondition: ConditionTier = .good,
+        createdAt: Date = Date()
     ) {
         self.id = id
-        self.query = query
-        self.maxPrice = maxPrice
-        self.minScore = minScore
-        self.platforms = platforms
+        self.name = name
+        self.targetPrice = targetPrice
+        self.minCondition = minCondition
+        self.createdAt = createdAt
     }
 }
 
-struct SavedFind: Codable, Identifiable, Equatable {
-    let id: UUID
-    let platform: String
-    let query: String
-    let title: String
-    let price: Double?
-    let url: String
-    let savedAt: Date
-}
-
-enum Marketplace: String, CaseIterable, Identifiable {
-    case ebay = "eBay"
-    case depop = "Depop"
-    case vinted = "Vinted"
-    case grailed = "Grailed"
-    case mercari = "Mercari"
-    case poshmark = "Poshmark"
+enum ConditionTier: String, Codable, CaseIterable, Identifiable {
+    case deadstock = "New / DS"
+    case vnds = "Like New / VNDS"
+    case good = "Good / Clean"
+    case any = "Any"
 
     var id: String { rawValue }
 
-    func searchURL(query: String, maxPrice: Double?) -> URL? {
-        let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+    var minRank: Int {
         switch self {
-        case .ebay:
-            var s = "https://www.ebay.com/sch/i.html?_nkw=\(encoded)&_sop=10"
-            if let maxPrice { s += "&_udhi=\(Int(maxPrice))" }
-            return URL(string: s)
-        case .depop:
-            var s = "https://www.depop.com/search/?q=\(encoded)"
-            if let maxPrice { s += "&priceMax=\(Int(maxPrice))" }
-            return URL(string: s)
-        case .vinted:
-            var s = "https://www.vinted.com/catalog?search_text=\(encoded)&order=newest_first"
-            if let maxPrice { s += "&price_to=\(Int(maxPrice))" }
-            return URL(string: s)
-        case .grailed:
-            return URL(string: "https://www.grailed.com/shop?query=\(encoded)")
-        case .mercari:
-            return URL(string: "https://www.mercari.com/search/?keyword=\(encoded)")
-        case .poshmark:
-            return URL(string: "https://poshmark.com/search?query=\(encoded)")
+        case .deadstock: return 4
+        case .vnds: return 3
+        case .good: return 2
+        case .any: return 1
         }
     }
 }
 
-// MARK: - Local Store
+struct AgentListing: Identifiable, Codable, Equatable {
+    let id: String
+    let platform: String
+    let ticketName: String
+    let title: String
+    let price: Double
+    let conditionLabel: String
+    let conditionRank: Int
+    let qualityScore: Int
+    let imageURL: String?
+    let listingURL: String
+}
+
+// MARK: - Condition & Quality Scorer
+
+enum ListingEvaluator {
+    private static let junkKeywords = [
+        "replacement box", "box only", "empty box", "laces only",
+        "heavily worn", "beat", "beaters", "trashed", "hole", "ripped",
+        "torn", "stained", "scuffed badly", "peeling", "sole separation",
+        "for parts", "read description", "rep ", "reps ", "ua "
+    ]
+
+    private static let dsKeywords = [
+        "brand new", "deadstock", "ds ", "bnwt", "bnib", "nwt", "nib",
+        "never worn", "unworn", "new with box", "new with tags"
+    ]
+
+    private static let vndsKeywords = [
+        "vnds", "like new", "worn once", "worn 1x", "worn twice",
+        "9.5/10", "9/10", "mint", "near deadstock", "excellent"
+    ]
+
+    private static let goodKeywords = [
+        "very good", "gently used", "lightly worn", "8.5/10", "8/10", "clean", "pre-owned"
+    ]
+
+    static func classifyCondition(title: String, rawCondition: String) -> (label: String, rank: Int, isJunk: Bool) {
+        let blob = "\(title) \(rawCondition)".lowercased()
+
+        if junkKeywords.contains(where: { blob.contains($0) }) {
+            return ("Poor / Flawed", 1, true)
+        }
+        if dsKeywords.contains(where: { blob.contains($0) }) {
+            return ("New / DS", 4, false)
+        }
+        if vndsKeywords.contains(where: { blob.contains($0) }) {
+            return ("Like New", 3, false)
+        }
+        if goodKeywords.contains(where: { blob.contains($0) }) {
+            return ("Good", 2, false)
+        }
+        return (rawCondition.isEmpty ? "Pre-Owned" : rawCondition, 2, false)
+    }
+
+    static func score(
+        price: Double,
+        targetPrice: Double?,
+        conditionRank: Int,
+        isJunk: Bool
+    ) -> Int {
+        if isJunk || price <= 5 { return 0 }
+
+        var total = 0
+
+        // Condition weight (up to 55 pts)
+        switch conditionRank {
+        case 4: total += 55
+        case 3: total += 45
+        case 2: total += 30
+        default: total += 10
+        }
+
+        // Price vs target weight (up to 45 pts)
+        if let target = targetPrice, target > 0 {
+            if price > target * 1.15 {
+                return 0 // Auto-filter way over budget
+            }
+            let ratio = price / target
+            if ratio <= 0.70 { total += 45 }
+            else if ratio <= 0.85 { total += 38 }
+            else if ratio <= 1.00 { total += 30 }
+            else { total += 15 }
+        } else {
+            total += 25
+        }
+
+        return min(100, total)
+    }
+}
+
+// MARK: - On-Device Search Agent
 
 @MainActor
-final class ClientStore: ObservableObject {
-    private let watchlistKey = "p10finder_client_watchlist_v1"
-    private let savedFindsKey = "p10finder_client_saved_finds_v1"
+final class SearchAgentStore: ObservableObject {
+    private let ticketsKey = "p10finder_agent_tickets_v1"
 
-    @Published var watchlist: [ClientWatchItem] = [] {
-        didSet { saveWatchlist() }
+    @Published var tickets: [SearchTicket] = [] {
+        didSet { saveTickets() }
     }
-
-    @Published var savedFinds: [SavedFind] = [] {
-        didSet { saveFinds() }
-    }
+    @Published var activeTicket: SearchTicket?
+    @Published var results: [AgentListing] = []
+    @Published var isSearching = false
+    @Published var statusNote: String?
 
     init() {
-        load()
-        if watchlist.isEmpty {
-            watchlist = [
-                ClientWatchItem(query: "arc'teryx beta lt", maxPrice: 300, minScore: 70),
-                ClientWatchItem(query: "carhartt detroit jacket", maxPrice: 140, minScore: 65),
-                ClientWatchItem(query: "stussy zip hoodie", maxPrice: 90, minScore: 65)
+        loadTickets()
+        if tickets.isEmpty {
+            tickets = [
+                SearchTicket(name: "Air Force 1", targetPrice: 85, minCondition: .vnds),
+                SearchTicket(name: "Carhartt Detroit Jacket", targetPrice: 140, minCondition: .good),
+                SearchTicket(name: "Arc'teryx Beta LT", targetPrice: 280, minCondition: .vnds)
             ]
         }
+        activeTicket = tickets.first
     }
 
-    func addWatch(query: String, maxPrice: Double?, minScore: Double, platforms: [String]) {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let chosen = platforms.isEmpty ? Marketplace.allCases.map(\.rawValue) : platforms
-        watchlist.insert(
-            ClientWatchItem(query: trimmed, maxPrice: maxPrice, minScore: minScore, platforms: chosen),
-            at: 0
+    func createTicket(name: String, targetPrice: Double?, minCondition: ConditionTier) -> SearchTicket? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let ticket = SearchTicket(name: trimmed, targetPrice: targetPrice, minCondition: minCondition)
+        tickets.insert(ticket, at: 0)
+        activeTicket = ticket
+        return ticket
+    }
+
+    func deleteTickets(at offsets: IndexSet) {
+        tickets.remove(atOffsets: offsets)
+        if let current = activeTicket, !tickets.contains(current) {
+            activeTicket = tickets.first
+        }
+    }
+
+    func runAgent(for ticket: SearchTicket) async {
+        activeTicket = ticket
+        isSearching = true
+        statusNote = "Scanning & filtering for \"\(ticket.name)\"..."
+        defer { isSearching = false }
+
+        async let ebayItems = fetchEbayListings(ticket: ticket)
+        async let grailedItems = fetchWebListings(
+            platform: "Grailed",
+            urlString: "https://www.grailed.com/shop?query=\(encode(ticket.name))",
+            ticket: ticket
         )
-    }
-
-    func deleteWatch(at offsets: IndexSet) {
-        watchlist.remove(atOffsets: offsets)
-    }
-
-    func logFind(platform: String, query: String, title: String, price: Double?, url: String) {
-        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedURL.isEmpty else { return }
-        let item = SavedFind(
-            id: UUID(),
-            platform: platform,
-            query: query,
-            title: trimmedTitle.isEmpty ? query : trimmedTitle,
-            price: price,
-            url: trimmedURL,
-            savedAt: Date()
+        async let depopItems = fetchWebListings(
+            platform: "Depop",
+            urlString: "https://www.depop.com/search/?q=\(encode(ticket.name))",
+            ticket: ticket
         )
-        savedFinds.insert(item, at: 0)
+
+        let combined = await (ebayItems + grailedItems + depopItems)
+
+        // Deduplicate & sort best condition + price score first
+        var seen = Set<String>()
+        let ranked = combined
+            .filter { item in
+                guard !seen.contains(item.listingURL) else { return false }
+                seen.insert(item.listingURL)
+                return item.conditionRank >= ticket.minCondition.minRank && item.qualityScore >= 55
+            }
+            .sorted {
+                if $0.qualityScore != $1.qualityScore {
+                    return $0.qualityScore > $1.qualityScore
+                }
+                return $0.price < $1.price
+            }
+
+        results = ranked
+        if ranked.isEmpty {
+            statusNote = "0 clean matches passed filters (or site blocked headless load). Try lowering condition tier or raising target price."
+        } else {
+            statusNote = "Showing \(ranked.count) filtered picks (junk & beaters hidden)"
+        }
     }
 
-    func deleteSavedFinds(at offsets: IndexSet) {
-        savedFinds.remove(atOffsets: offsets)
+    private func encode(_ s: String) -> String {
+        s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
     }
 
-    func exportJSON() -> String {
-        let payload: [String: Any] = [
-            "exported_at": ISO8601DateFormatter().string(from: Date()),
-            "watchlist_count": watchlist.count,
-            "saved_finds_count": savedFinds.count
-        ]
+    // Fast HTML parse for eBay search cards
+    private func fetchEbayListings(ticket: SearchTicket) async -> [AgentListing] {
+        var urlStr = "https://www.ebay.com/sch/i.html?_nkw=\(encode(ticket.name))&_sop=10&LH_BIN=1"
+        if let maxP = ticket.targetPrice {
+            urlStr += "&_udhi=\(Int(maxP * 1.15))"
+        }
+        guard let url = URL(string: urlStr) else { return [] }
+
+        var req = URLRequest(url: url)
+        req.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+            forHTTPHeaderField: "User-Agent"
+        )
+
+        do {
+            let (data, _) = try await URLSession.shared.data(for: req)
+            guard let html = String(data: data, encoding: .utf8) else { return [] }
+            return parseEbayHTML(html, ticket: ticket)
+        } catch {
+            return []
+        }
+    }
+
+    private func parseEbayHTML(_ html: String, ticket: SearchTicket) -> [AgentListing] {
+        let blocks = html.components(separatedBy: "s-item__wrapper")
+        var items: [AgentListing] = []
+
+        for block in blocks.dropFirst().prefix(30) {
+            guard
+                let link = extractFirst(in: block, pattern: #"href="(https://www\.ebay\.com/itm/[^"?]+)"#),
+                let rawTitle = extractFirst(in: block, pattern: #"s-item__title[^>]*>(?:<span[^>]*>)?([^<]+)"#),
+                let priceStr = extractFirst(in: block, pattern: #"\$([0-9]+(?:\.[0-9]{2})?)"#),
+                let price = Double(priceStr)
+            else { continue }
+
+            let title = rawTitle
+                .replacingOccurrences(of: "New Listing", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if title.isEmpty || title.lowercased().contains("shop on ebay") { continue }
+
+            let rawCond = extractFirst(in: block, pattern: #"SECONDARY_INFO[^>]*>([^<]+)"#) ?? ""
+            let img = extractFirst(in: block, pattern: #"<img[^>]+src="(https://i\.ebayimg\.com/[^"]+)""#)
+
+            let evaluated = ListingEvaluator.classifyCondition(title: title, rawCondition: rawCond)
+            let score = ListingEvaluator.score(
+                price: price,
+                targetPrice: ticket.targetPrice,
+                conditionRank: evaluated.rank,
+                isJunk: evaluated.isJunk
+            )
+
+            items.append(AgentListing(
+                id: "ebay_\(link.hashValue)",
+                platform: "eBay",
+                ticketName: ticket.name,
+                title: title,
+                price: price,
+                conditionLabel: evaluated.label,
+                conditionRank: evaluated.rank,
+                qualityScore: score,
+                imageURL: img,
+                listingURL: link
+            ))
+        }
+        return items
+    }
+
+    // Headless WKWebView DOM snapshot for JS-rendered marketplaces
+    private func fetchWebListings(platform: String, urlString: String, ticket: SearchTicket) async -> [AgentListing] {
+        guard let url = URL(string: urlString) else { return [] }
+        let rawCards = await HeadlessExtractor.shared.scrapeCards(url: url)
+        return rawCards.compactMap { card in
+            guard
+                let title = card["title"], !title.isEmpty,
+                let href = card["href"], !href.isEmpty,
+                let priceText = card["price"],
+                let price = Double(priceText.replacingOccurrences(of: "[^0-9.]", with: "", options: .regularExpression)),
+                price > 5
+            else { return nil }
+
+            let evaluated = ListingEvaluator.classifyCondition(title: title, rawCondition: card["meta"] ?? "")
+            let score = ListingEvaluator.score(
+                price: price,
+                targetPrice: ticket.targetPrice,
+                conditionRank: evaluated.rank,
+                isJunk: evaluated.isJunk
+            )
+
+            return AgentListing(
+                id: "\(platform.lowercased())_\(href.hashValue)",
+                platform: platform,
+                ticketName: ticket.name,
+                title: title,
+                price: price,
+                conditionLabel: evaluated.label,
+                conditionRank: evaluated.rank,
+                qualityScore: score,
+                imageURL: card["img"],
+                listingURL: href
+            )
+        }
+    }
+
+    private func extractFirst(in text: String, pattern: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        let range = NSRange(text.startIndex..., in: text)
         guard
-            let watchData = try? JSONEncoder().encode(watchlist),
-            let findsData = try? JSONEncoder().encode(savedFinds),
-            let watchObj = try? JSONSerialization.jsonObject(with: watchData),
-            let findsObj = try? JSONSerialization.jsonObject(with: findsData)
-        else { return "{}" }
-
-        var full = payload
-        full["watchlist"] = watchObj
-        full["saved_finds"] = findsObj
-        guard
-            let out = try? JSONSerialization.data(withJSONObject: full, options: [.prettyPrinted]),
-            let str = String(data: out, encoding: .utf8)
-        else { return "{}" }
-        return str
+            let match = regex.firstMatch(in: text, range: range),
+            match.numberOfRanges > 1,
+            let r = Range(match.range(at: 1), in: text)
+        else { return nil }
+        return String(text[r])
     }
 
-    private func load() {
-        if let data = UserDefaults.standard.data(forKey: watchlistKey),
-           let decoded = try? JSONDecoder().decode([ClientWatchItem].self, from: data) {
-            watchlist = decoded
-        }
-        if let data = UserDefaults.standard.data(forKey: savedFindsKey),
-           let decoded = try? JSONDecoder().decode([SavedFind].self, from: data) {
-            savedFinds = decoded
+    private func loadTickets() {
+        if let data = UserDefaults.standard.data(forKey: ticketsKey),
+           let decoded = try? JSONDecoder().decode([SearchTicket].self, from: data) {
+            tickets = decoded
         }
     }
 
-    private func saveWatchlist() {
-        if let data = try? JSONEncoder().encode(watchlist) {
-            UserDefaults.standard.set(data, forKey: watchlistKey)
+    private func saveTickets() {
+        if let data = try? JSONEncoder().encode(tickets) {
+            UserDefaults.standard.set(data, forKey: ticketsKey)
+        }
+    }
+}
+
+// MARK: - Headless WKWebView Extractor
+
+@MainActor
+final class HeadlessExtractor: NSObject, WKNavigationDelegate {
+    static let shared = HeadlessExtractor()
+
+    private var webView: WKWebView?
+    private var continuation: CheckedContinuation<[[String: String]], Never>?
+
+    func scrapeCards(url: URL) async -> [[String: String]] {
+        await withCheckedContinuation { cont in
+            self.continuation = cont
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .default()
+            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+            wv.navigationDelegate = self
+            self.webView = wv
+            wv.load(URLRequest(url: url))
+
+            Task {
+                try? await Task.sleep(nanoseconds: 7_500_000_000)
+                await self.finishExtraction()
+            }
         }
     }
 
-    private func saveFinds() {
-        if let data = try? JSONEncoder().encode(savedFinds) {
-            UserDefaults.standard.set(data, forKey: savedFindsKey)
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        Task {
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            await finishExtraction()
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        Task { await finishExtraction() }
+    }
+
+    private func finishExtraction() async {
+        guard let cont = continuation else { return }
+        continuation = nil
+
+        let js = """
+        (() => {
+          const out = [];
+          const links = Array.from(document.querySelectorAll('a[href]'));
+          for (const a of links) {
+            const href = a.href || '';
+            if (!href.includes('/products/') && !href.includes('/listings/')) continue;
+            const card = a.closest('li, article, div') || a;
+            const text = (card.innerText || '').trim();
+            const priceMatch = text.match(/\\$\\s*([0-9]+(?:\\.[0-9]{2})?)/);
+            if (!priceMatch) continue;
+            const img = card.querySelector('img')?.src || '';
+            const lines = text.split('\\n').map(s => s.trim()).filter(Boolean);
+            const title = lines.find(l => !l.startsWith('$') && l.length > 4) || '';
+            out.push({ href, price: priceMatch[1], title, img, meta: lines.join(' ') });
+            if (out.length >= 25) break;
+          }
+          return out;
+        })();
+        """
+
+        if let raw = try? await webView?.evaluateJavaScript(js) as? [[String: String]] {
+            webView = nil
+            cont.resume(returning: raw)
+        } else {
+            webView = nil
+            cont.resume(returning: [])
         }
     }
 }
@@ -180,294 +427,210 @@ final class ClientStore: ObservableObject {
 
 @main
 struct P10finderApp: App {
-    @StateObject private var store = ClientStore()
+    @StateObject private var agent = SearchAgentStore()
 
     var body: some Scene {
         WindowGroup {
             TabView {
-                LauncherView()
-                    .tabItem { Label("Launch", systemImage: "safari.fill") }
+                AgentFeedView()
+                    .tabItem { Label("Agent", systemImage: "sparkle.magnifyingglass") }
 
-                SavedFindsView()
-                    .tabItem { Label("Saved", systemImage: "bookmark.fill") }
-
-                WatchlistEditorView()
-                    .tabItem { Label("Watchlist", systemImage: "binoculars.fill") }
+                TicketsView()
+                    .tabItem { Label("Tickets", systemImage: "ticket.fill") }
             }
-            .environmentObject(store)
+            .environmentObject(agent)
         }
     }
 }
 
-// MARK: - Launcher Tab
+// MARK: - Agent Feed (Quick Ticket + Visual Cards)
 
-struct LauncherView: View {
-    @EnvironmentObject private var store: ClientStore
+struct AgentFeedView: View {
+    @EnvironmentObject private var agent: SearchAgentStore
     @Environment(\.openURL) private var openURL
-    @State private var selectedPlatform: Marketplace = .ebay
+
+    @State private var itemName = ""
+    @State private var targetPriceText = ""
+    @State private var minCondition: ConditionTier = .good
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 10) {
+                // Quick Ticket Creator Bar
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        TextField("Item name (e.g. Air Force 1)", text: $itemName)
+                            .textFieldStyle(.roundedBorder)
+
+                        TextField("Target $", text: $targetPriceText)
+                            .keyboardType(.decimalPad)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 90)
+                    }
+
+                    HStack {
+                        Picker("Min Condition", selection: $minCondition) {
+                            ForEach(ConditionTier.allCases) { tier in
+                                Text(tier.rawValue).tag(tier)
+                            }
+                        }
+                        .pickerStyle(.menu)
+
+                        Spacer()
+
+                        Button {
+                            if let ticket = agent.createTicket(
+                                name: itemName,
+                                targetPrice: Double(targetPriceText),
+                                minCondition: minCondition
+                            ) {
+                                itemName = ""
+                                targetPriceText = ""
+                                Task { await agent.runAgent(for: ticket) }
+                            }
+                        } label: {
+                            Label("Run Ticket", systemImage: "magnifyingglass")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(itemName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || agent.isSearching)
+                    }
+                }
+                .padding(.horizontal)
+
+                // Saved Ticket Pills
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(Marketplace.allCases) { market in
+                        ForEach(agent.tickets) { ticket in
                             Button {
-                                selectedPlatform = market
+                                Task { await agent.runAgent(for: ticket) }
                             } label: {
-                                Text(market.rawValue)
-                                    .font(.subheadline.weight(.medium))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(selectedPlatform == market ? Color.accentColor : Color(.secondarySystemBackground))
-                                    .foregroundStyle(selectedPlatform == market ? .white : .primary)
-                                    .clipShape(Capsule())
+                                HStack(spacing: 4) {
+                                    Text(ticket.name)
+                                    if let p = ticket.targetPrice {
+                                        Text("≤$\(Int(p))")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(agent.activeTicket?.id == ticket.id ? Color.accentColor.opacity(0.2) : Color(.secondarySystemBackground))
+                                .clipShape(Capsule())
                             }
                         }
                     }
                     .padding(.horizontal)
                 }
 
-                List {
-                    ForEach(store.watchlist) { item in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(item.query)
-                                    .font(.headline)
-                                Spacer()
-                                if let maxPrice = item.maxPrice {
-                                    Text("≤ $\(maxPrice, specifier: "%.0f")")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
+                if agent.isSearching {
+                    ProgressView("Filtering listings by condition & price...")
+                        .padding(.vertical, 8)
+                } else if let note = agent.statusNote {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal)
+                }
 
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(Marketplace.allCases) { market in
-                                        if item.platforms.contains(market.rawValue),
-                                           let url = market.searchURL(query: item.query, maxPrice: item.maxPrice) {
-                                            Button {
-                                                openURL(url)
-                                            } label: {
-                                                Label(market.rawValue, systemImage: "arrow.up.right.square")
-                                                    .font(.caption.weight(.semibold))
-                                            }
-                                            .buttonStyle(.bordered)
-                                        }
-                                    }
-                                }
+                // In-App Visual Feed
+                List(agent.results) { item in
+                    ListingCardRow(item: item)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            if let url = URL(string: item.listingURL) {
+                                openURL(url)
                             }
                         }
-                        .padding(.vertical, 4)
-                    }
                 }
                 .listStyle(.plain)
             }
             .navigationTitle("P10finder")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    if let first = store.watchlist.first,
-                       let url = selectedPlatform.searchURL(query: first.query, maxPrice: first.maxPrice) {
-                        Button {
-                            openURL(url)
-                        } label: {
-                            Image(systemName: "bolt.fill")
-                        }
-                    }
+            .task {
+                if agent.results.isEmpty, let first = agent.activeTicket {
+                    await agent.runAgent(for: first)
                 }
             }
         }
     }
 }
 
-// MARK: - Saved Finds Tab
+struct ListingCardRow: View {
+    let item: AgentListing
 
-struct SavedFindsView: View {
-    @EnvironmentObject private var store: ClientStore
-    @Environment(\.openURL) private var openURL
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            AsyncImage(url: URL(string: item.imageURL ?? "")) { phase in
+                switch phase {
+                case .success(let img):
+                    img.resizable().scaledToFill()
+                default:
+                    Color(.tertiarySystemBackground)
+                        .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+                }
+            }
+            .frame(width: 84, height: 84)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
 
-    @State private var showAddSheet = false
-    @State private var platform = Marketplace.ebay.rawValue
-    @State private var query = ""
-    @State private var title = ""
-    @State private var priceText = ""
-    @State private var urlText = ""
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(item.platform)
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color(.secondarySystemBackground))
+                        .clipShape(Capsule())
+
+                    Text(item.conditionLabel)
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(item.conditionRank >= 3 ? Color.green.opacity(0.18) : Color.blue.opacity(0.15))
+                        .foregroundStyle(item.conditionRank >= 3 ? .green : .blue)
+                        .clipShape(Capsule())
+
+                    Spacer()
+
+                    Text("$\(item.price, specifier: "%.0f")")
+                        .font(.headline.monospacedDigit())
+                }
+
+                Text(item.title)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(2)
+
+                Text("Match Score \(item.qualityScore)/100")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+// MARK: - Saved Tickets Manager
+
+struct TicketsView: View {
+    @EnvironmentObject private var agent: SearchAgentStore
 
     var body: some View {
         NavigationStack {
             List {
-                if store.savedFinds.isEmpty {
-                    ContentUnavailableView(
-                        "No Saved Finds",
-                        systemImage: "bookmark",
-                        description: Text("Tap + to log a listing link and track what you spot.")
-                    )
-                } else {
-                    ForEach(store.savedFinds) { find in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(find.platform)
-                                    .font(.caption.bold())
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(Color(.secondarySystemBackground))
-                                    .clipShape(Capsule())
-                                Text(find.query)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                if let price = find.price {
-                                    Text("$\(price, specifier: "%.0f")")
-                                        .font(.headline.monospacedDigit())
-                                }
-                            }
-                            Text(find.title)
-                                .font(.subheadline.weight(.medium))
-                                .lineLimit(2)
+                ForEach(agent.tickets) { ticket in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(ticket.name)
+                            .font(.headline)
+                        HStack(spacing: 10) {
+                            Text(ticket.targetPrice != nil ? "Target: $\(Int(ticket.targetPrice!))" : "Target: Any price")
+                            Text("Min condition: \(ticket.minCondition.rawValue)")
                         }
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            if let url = URL(string: find.url) {
-                                openURL(url)
-                            }
-                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
-                    .onDelete(perform: store.deleteSavedFinds)
                 }
+                .onDelete(perform: agent.deleteTickets)
             }
-            .navigationTitle("Saved")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showAddSheet = true
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                }
-            }
-            .sheet(isPresented: $showAddSheet) {
-                NavigationStack {
-                    Form {
-                        Picker("Platform", selection: $platform) {
-                            ForEach(Marketplace.allCases) { m in
-                                Text(m.rawValue).tag(m.rawValue)
-                            }
-                        }
-                        TextField("Watch query", text: $query)
-                        TextField("Item title", text: $title)
-                        TextField("Price (optional)", text: $priceText)
-                            .keyboardType(.decimalPad)
-                        TextField("Listing URL", text: $urlText)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                    }
-                    .navigationTitle("Log Find")
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Cancel") { showAddSheet = false }
-                        }
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Save") {
-                                store.logFind(
-                                    platform: platform,
-                                    query: query,
-                                    title: title,
-                                    price: Double(priceText),
-                                    url: urlText
-                                )
-                                query = ""
-                                title = ""
-                                priceText = ""
-                                urlText = ""
-                                showAddSheet = false
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Watchlist Tab
-
-struct WatchlistEditorView: View {
-    @EnvironmentObject private var store: ClientStore
-
-    @State private var query = ""
-    @State private var maxPriceText = ""
-    @State private var minScore: Double = 65
-    @State private var enabledPlatforms: Set<String> = Set(Marketplace.allCases.map(\.rawValue))
-    @State private var showExportSheet = false
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("New Watch") {
-                    TextField("e.g. rick owens ramones", text: $query)
-                    TextField("Max price (optional)", text: $maxPriceText)
-                        .keyboardType(.decimalPad)
-                    Stepper("Target Score: \(Int(minScore))", value: $minScore, in: 0...95, step: 5)
-
-                    ForEach(Marketplace.allCases) { market in
-                        Toggle(market.rawValue, isOn: Binding(
-                            get: { enabledPlatforms.contains(market.rawValue) },
-                            set: { on in
-                                if on { enabledPlatforms.insert(market.rawValue) }
-                                else { enabledPlatforms.remove(market.rawValue) }
-                            }
-                        ))
-                    }
-
-                    Button("Add Watch") {
-                        store.addWatch(
-                            query: query,
-                            maxPrice: Double(maxPriceText),
-                            minScore: minScore,
-                            platforms: Array(enabledPlatforms)
-                        )
-                        query = ""
-                        maxPriceText = ""
-                    }
-                }
-
-                Section("Active Watches") {
-                    ForEach(store.watchlist) { item in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.query).font(.headline)
-                            Text(item.platforms.joined(separator: ", "))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .onDelete(perform: store.deleteWatch)
-                }
-
-                Section("Backup") {
-                    Button("Export JSON Snapshot") {
-                        showExportSheet = true
-                    }
-                }
-            }
-            .navigationTitle("Watchlist")
-            .sheet(isPresented: $showExportSheet) {
-                NavigationStack {
-                    ScrollView {
-                        Text(store.exportJSON())
-                            .font(.caption.monospaced())
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding()
-                    }
-                    .navigationTitle("JSON Backup")
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { showExportSheet = false }
-                        }
-                    }
-                }
-            }
+            .navigationTitle("Tickets")
         }
     }
 }
